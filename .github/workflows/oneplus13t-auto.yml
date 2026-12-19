@@ -1,0 +1,313 @@
+# Один файл для форка kinginu/oneplus13t-fix-camera.
+# Путь в основной ветке: .github/workflows/oneplus13t-auto.yml
+# По умолчанию публикует ZIP. Для черновиков задайте переменную
+# репозитория CAMERA_AUTO_PUBLISH со значением false. Личный токен не нужен.
+name: OnePlus 13T Camera OTA
+on:
+  schedule:
+    - cron: '23 3 * * *'  # 06:23 МСК
+  workflow_dispatch:
+    inputs:
+      check_only:
+        description: 'Проверить версии и доступность OTA без сборки'
+        type: boolean
+        default: false
+
+concurrency:
+  group: oneplus13t-camera-ota
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # GitHub показывает черновики при наличии права на запись. В этом задании
+  # нет checkout, кода из репозитория и обработки файлов прошивок.
+  inventory:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      latest: ${{ steps.list.outputs.latest }}
+    steps:
+      - name: Найти последнюю сборку форка, включая черновики
+        id: list
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[].tag_name' > tags
+          last=$(sed -nE 's/^cam-CPH2723_([0-9]+(\.[0-9]+){3})$/\1/p' tags | sort -V | tail -1)
+          echo "latest=${last:-0.0.0.0}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: inventory
+    runs-on: ubuntu-24.04
+    timeout-minutes: 105
+    outputs:
+      tag: ${{ steps.pack.outputs.tag }}
+      sha: ${{ steps.pack.outputs.sha }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Запросить каталог OnePlus через скрипт исходного проекта
+        env:
+          OTA_SEED_OOS: ${{ vars.OTA_SEED_OOS }}
+          OTA_SEED_COS: ${{ vars.OTA_SEED_COS }}
+        run: |
+          set -euo pipefail
+          if ! /usr/bin/python3 -c 'import cryptography' 2>/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends python3-cryptography
+          fi
+          /usr/bin/python3 .github/scripts/ota_query.py selftest
+          /usr/bin/python3 .github/scripts/ota_query.py query --max-hops 16 \
+            --out "$RUNNER_TEMP/ota.json" >/dev/null
+
+      - name: Сопоставить CPH2723 EX01 и PKX110 CN01
+        id: pair
+        env:
+          LAST: ${{ needs.inventory.outputs.latest }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          doc = json.loads((Path(os.environ["RUNNER_TEMP"])/"ota.json").read_text())
+
+          def note(text):
+              print(text)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+                  print(text, file=out)
+
+          def parse_version(value):
+              if not re.fullmatch(r"[0-9]{1,2}\.[0-9]\.[0-9]{1,2}\.[0-9]{1,4}", value):
+                  raise SystemExit("Неизвестный формат версии. Проверьте нумерацию OnePlus.")
+              return tuple(map(int, value.split(".")))
+
+          versions = []
+          for key, model, region in (("oos","CPH2723","EX01"), ("cos","PKX110","CN01")):
+              entry = doc[key]
+              if entry.get("found") is not True:
+                  note(f"Нет новой полной версии для {model}. Повторим при следующем запуске.")
+                  raise SystemExit(0)
+              full = entry["version"]
+              if not full.startswith(model + "_"):
+                  raise SystemExit("Неверная модель в ответе OTA")
+              v = full.split("_",1)[1]
+              parse_version(v)
+              if entry["version_name"].replace(" ", "") != f"{full}({region})":
+                  raise SystemExit(f"Ожидался регион {region} для {model}. Проверьте каталог.")
+              if not re.fullmatch(r"[0-9a-fA-F]{32}", entry["md5"]) or entry["size"] <= 0:
+                  raise SystemExit("Неполные данные OTA")
+              versions.append(v)
+              note(f"* {full} ({region})")
+          if versions[0] != versions[1]:
+              note("Номера различаются. Автоматическую сборку пропускаем до выхода подходящей пары.")
+              raise SystemExit(0)
+          v = versions[0]
+          current = parse_version(v)
+          if current < (17,0,2,300) or current <= parse_version(os.environ["LAST"]):
+              note("Сборка уже есть в Releases или версия старее требуемой.")
+              raise SystemExit(0)
+          major, minor, patch, build = current
+          code = major * 10_000_000 + minor * 1_000_000 + patch * 10_000 + build
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"v={v}\ncode={code}", file=out)
+          PY
+
+      - name: Проверить доступность пакетов
+        if: steps.pair.outputs.v != ''
+        env:
+          CHECK_ONLY: ${{ inputs.check_only }}
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 .github/scripts/ota_query.py resolve "$RUNNER_TEMP/ota.json" oos >/dev/null
+          if [[ "$CHECK_ONLY" == true ]]; then
+            /usr/bin/python3 .github/scripts/ota_query.py resolve "$RUNNER_TEMP/ota.json" cos >/dev/null
+            echo 'Оба пакета доступны. Включена проверка без сборки.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Подготовить распаковщик и загрузить полную прошивку 13T
+        if: steps.pair.outputs.v != '' && !inputs.check_only
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends erofs-utils erofsfuse xz-utils aria2
+          work="$RUNNER_TEMP/camera"
+          mkdir -p "$work/images"
+          curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' \
+            https://github.com/ssut/payload-dumper-go/releases/download/1.3.0/payload-dumper-go_1.3.0_linux_amd64.tar.gz \
+            -o "$work/dumper.tar.gz"
+          echo "1b973d521cda71268ddbaa0388fe28d6a94b370c58e21352137c5f9077b0bfe7  $work/dumper.tar.gz" | sha256sum -c -
+          tar -xzf "$work/dumper.tar.gz" -C "$work" payload-dumper-go
+          info="$RUNNER_TEMP/ota.json"
+          size=$(jq -er '.cos.size' "$info")
+          digest=$(jq -er '.cos.md5 | ascii_downcase' "$info")
+          # Ссылка на CDN быстро истекает. Получаем её прямо перед загрузкой.
+          url=$(/usr/bin/python3 .github/scripts/ota_query.py resolve "$info" cos)
+          [[ "$url" == https://* ]]
+          echo "::add-mask::$url"
+          aria2c --file-allocation=none -x8 -s8 -k1M --max-tries=4 --retry-wait=10 \
+            --console-log-level=warn --summary-interval=0 --download-result=hide \
+            --dir="$work" --out=cos.zip "$url"
+          [[ "$(stat -c %s "$work/cos.zip")" == "$size" ]]
+          echo "$digest  $work/cos.zip" | md5sum -c -
+          "$work/payload-dumper-go" -p odm -o "$work/images" "$work/cos.zip"
+          test -s "$work/images/odm.img"
+          rm -- "$work/cos.zip"
+
+      - name: Проверить ODM и собрать ZIP из шаблона модуля
+        id: pack
+        if: steps.pair.outputs.v != '' && !inputs.check_only
+        env:
+          VERSION: ${{ steps.pair.outputs.v }}
+          CODE: ${{ steps.pair.outputs.code }}
+        run: |
+          set -euo pipefail
+          source .github/scripts/extract_odm_lib.sh
+          work="$RUNNER_TEMP/camera"
+          export ODM="$work/mnt"
+          mount_odm "$work/images/odm.img" "$ODM"
+          trap 'unmount_odm "$ODM"' EXIT
+          mountpoint -q "$ODM"
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, json, os, re, zipfile
+
+          root = Path("module")
+          odm = Path(os.environ["ODM"]).resolve(strict=True)
+          v, code = os.environ["VERSION"], int(os.environ["CODE"])
+          version, source = "CPH2723_" + v, "PKX110_" + v
+          tag = "cam-" + version
+          base = "https://github.com/" + os.environ["GITHUB_REPOSITORY"] + "/releases"
+          feed = base + "/latest/download/update.json"
+          assets = base + "/download/" + tag
+          out = Path("dist")
+          out.mkdir()
+          target = out / f"oneplus13t-fix-camera-{version}.zip"
+
+          def require(condition, msg):
+              if not condition:
+                  raise SystemExit(msg)
+
+          prop = (root/"module.prop").read_text()
+          require("id=oneplus13t-fix-camera" in prop.splitlines(), "Не тот модуль")
+          for key, value in (("version",version), ("versionCode",code), ("updateJson",feed)):
+              prop, count = re.subn(rf"(?m)^{key}=.*$", f"{key}={value}", prop)
+              require(count == 1, f"Неверное поле {key} в module.prop")
+
+          paths = sorted(root.rglob("*"))
+          require(not any(p.is_symlink() for p in paths), "В шаблоне есть символические ссылки")
+          files = {p.relative_to(root).as_posix():p for p in paths if p.is_file()}
+          expected = {"module.prop", "post-fs-data.sh", "META-INF/com/google/android/update-binary",
+                      "META-INF/com/google/android/updater-script", "odm/lib64/hw/camera.oemlayer.so",
+                      "odm/etc/camera/CameraHWConfiguration.config", "odm/lib64/camera/revision.txt"}
+          for name in ("Main","Front","Tele","Wide"):
+              expected.add(f"odm/lib64/camera/com.qti.sensormodule.pagani{name}.bin")
+          require(expected <= files.keys(), "Неполный шаблон модуля")
+          # Берём ровно те пути, которые перечислены в исходном модуле.
+          # Если в новой прошивке файла нет, не подмешиваем старый в новый пакет.
+          count = 0
+          with zipfile.ZipFile(target,"w",compression=zipfile.ZIP_DEFLATED,compresslevel=9) as z:
+              for name, path in files.items():
+                  if name == "module.prop":
+                      data = prop.encode()
+                  elif name.startswith("odm/"):
+                      src = odm / name[4:]
+                      require(src.resolve(strict=True) == src and src.is_file(),f"Проверьте {name}")
+                      require(0 < src.stat().st_size <= 200*1024**2, f"Необычный размер {name}")
+                      data = src.read_bytes()
+                      if name.endswith(".so"):
+                          require(data[:6] == b"\x7fELF\x02\x01" and data[18:20] == b"\xb7\x00",
+                                  f"Ожидалась библиотека arm64 для {name}")
+                      if name.endswith("/CameraHWConfiguration.config"):
+                          require(re.search(rb"(?m)^\s*Project\s*=\s*24821\b", data), "Это не 13T / 24821")
+                      count += 1
+                  else:
+                      data = path.read_bytes()
+                  info = zipfile.ZipInfo(name)
+                  info.create_system = 3
+                  info.external_attr = (0o100755 if path.stat().st_mode & 0o111 else 0o100644) << 16
+                  z.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+          with zipfile.ZipFile(target) as z:
+              require(z.testzip() is None and set(z.namelist()) == files.keys(), "Некорректный ZIP")
+              require(z.read("module.prop") == prop.encode(), "Ошибка метаданных ZIP")
+
+          digest = hashlib.sha256(target.read_bytes()).hexdigest()
+          update = dict(version=version, versionCode=code, zipUrl=assets+"/"+target.name,
+                        changelog=assets+"/changelog.md")
+          (out/"update.json").write_text(json.dumps(update,indent=2)+"\n")
+          (out/"SHA256SUMS").write_text(f"{digest}  {target.name}\n")
+          notes = (f"### OnePlus 13T · {version}(EX01)\n\n"
+                   f"Для 13T (проект 24821), переведённого на прошивку 13s. Источник ODM — "
+                   f"{source}(CN01). Обновлено из прошивки {count} файлов ODM.\n\n"
+                   "Устанавливайте только на указанную версию прошивки. Автоматическая сборка "
+                   "не проверяет работу камеры на телефоне. Сохранены исходные профили питания "
+                   "и зарядки из комплекта 13T, а также скрипты проекта kinginu.\n\n"
+                   f"SHA-256 \u0060{digest}\u0060\n")
+          (out/"changelog.md").write_text(notes)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as outvars:
+              print(f"tag={tag}\nsha={digest}",file=outvars)
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as summary:
+              print(notes,file=summary)
+          PY
+
+      - name: Передать проверенный пакет в задание выпуска
+        if: steps.pack.outputs.tag != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: camera-release
+          path: dist/
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: needs.build.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: camera-release
+          path: dist
+      - name: Создать выпуск в этом форке
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          SHA: ${{ needs.build.outputs.sha }}
+          AUTO_PUBLISH: ${{ vars.CAMERA_AUTO_PUBLISH || 'true' }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^cam-CPH2723_[0-9]+(\.[0-9]+){3}$ && "$SHA" =~ ^[0-9a-f]{64}$ ]]
+          version="${TAG#cam-}"
+          zip="dist/oneplus13t-fix-camera-$version.zip"
+          echo "$SHA  $zip" | sha256sum -c -
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' > tags
+          last=$(sed -nE 's/^cam-CPH2723_([0-9]+(\.[0-9]+){3})$/\1/p' tags | sort -V | tail -1)
+          new="${version#CPH2723_}"
+          if [[ -n "$last" ]] && printf '%s\n%s\n' "$new" "$last" | sort -V -C; then
+            echo "Уже существует такая же или более новая сборка." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          flags=(--draft)
+          if [[ "$AUTO_PUBLISH" == true ]]; then
+            flags=(--latest)
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "OnePlus 13T Camera · $version" --notes-file dist/changelog.md \
+            "${flags[@]}" "$zip" dist/update.json dist/changelog.md dist/SHA256SUMS \
+            | tee -a "$GITHUB_STEP_SUMMARY"
